@@ -1,0 +1,153 @@
+name: ffmpeg-normalize
+title: ffmpeg-normalize
+summary: Brings the audio of music, podcasts and videos to the same loudness with FFmpeg, by EBU R128, RMS or peak level, and writes ReplayGain tags.
+homepage: https://github.com/slhck/ffmpeg-normalize
+# ffmpeg-normalize, Rich and the smaller packages are MIT. mutagen is
+# GPL-2.0-or-later, tqdm MPL-2.0 and MIT, Pygments BSD-2-Clause with one lexer
+# under Apache-2.0. BSD-3-Clause, ISC and PSF-2.0 are in the packages that pip
+# vendors.
+license: MIT AND GPL-2.0-or-later AND MPL-2.0 AND BSD-2-Clause AND BSD-3-Clause AND Apache-2.0 AND ISC AND PSF-2.0
+upstream:
+  source: pypi
+  project: ffmpeg-normalize
+  tag-pattern: '^(\d+\.\d+\.\d+)$'
+  version-template: '{1}'
+  versioning: semver
+  version: 1.46.7
+  cooldown: 24h
+  publisher: slhck/ffmpeg-normalize
+image:
+  entrypoint: [ffmpeg-normalize]
+  cmd: [--help]
+  env: {PYTHONUNBUFFERED: "1"}
+test:
+  - |
+    ffmpeg-normalize --version > version.txt
+    if [ "$(cat version.txt)" != "ffmpeg-normalize v$VERSION" ]; then
+      echo "expected 'ffmpeg-normalize v$VERSION', got:" >&2
+      cat version.txt >&2
+      exit 1
+    fi
+    ffmpeg-normalize --help > help.txt
+    grep -Fq -- '--target-level' help.txt || { cat help.txt >&2; echo "--help does not list --target-level" >&2; exit 1; }
+    /usr/local/lib/ffmpeg-normalize/bin/python3 -m pip --disable-pip-version-check check > check.txt \
+      || { cat check.txt >&2; exit 1; }
+  - |
+    # The built-in presets, and one from the configuration directory.
+    mkdir -p config/ffmpeg-normalize/presets
+    printf '{"target-level": -18.0, "true-peak": -3.0}\n' > config/ffmpeg-normalize/presets/voice.json
+    XDG_CONFIG_HOME="$PWD/config" ffmpeg-normalize --list-presets > presets.txt
+    for line in 'music (builtin)' 'podcast (builtin)' 'streaming-video (builtin)' 'voice (user)'; do
+      grep -Fqx "  - $line" presets.txt || { cat presets.txt >&2; echo "no preset '$line'" >&2; exit 1; }
+    done
+  - |
+    # The slim image has no ffmpeg, so this one stands in for it: it lists the
+    # loudnorm filter, rejects every input file and records its arguments.
+    cat > ffmpeg-stub <<'EOS'
+    #!/bin/sh
+    echo "$*" >> calls.txt
+    case "$*" in
+      *-filters*) echo ' ... loudnorm          A->A       EBU R128 loudness normalization' ;;
+      *) echo 'Invalid data found when processing input' >&2; exit 1 ;;
+    esac
+    EOS
+    chmod +x ffmpeg-stub
+    printf 'not audio\n' > broken.wav
+    rc=0; FFMPEG_PATH="$PWD/ffmpeg-stub" ffmpeg-normalize broken.wav -o fixed.wav > stub.txt 2>&1 || rc=$?
+    if [ "$rc" != 1 ] || ! grep -Fq 'Invalid or corrupted media file: broken.wav' stub.txt \
+      || ! grep -q '^-i broken\.wav ' calls.txt; then
+      echo "expected exit status 1 and a message about broken.wav, got $rc:" >&2
+      cat stub.txt calls.txt >&2
+      exit 1
+    fi
+    rc=0; FFMPEG_PATH=/nonexistent/ffmpeg ffmpeg-normalize broken.wav > missing.txt 2>&1 || rc=$?
+    if [ "$rc" != 1 ] || ! grep -Fq 'ffmpeg executable does not exist: /nonexistent/ffmpeg' missing.txt; then
+      echo "expected exit status 1 and a message about the missing ffmpeg, got $rc:" >&2
+      cat missing.txt >&2
+      exit 1
+    fi
+examples:
+  - title: Normalize a recording to -23 LUFS, the EBU R128 level, as WAV
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/ffmpeg-normalize interview.wav -o interview-normalized.wav
+  - title: Normalize a podcast episode to -16 LUFS and write it as MP3
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/ffmpeg-normalize episode.wav --preset podcast -b:a 128k -o episode.mp3
+  - title: Normalize the sound of a video and leave the picture as it is
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/ffmpeg-normalize lecture.mp4 -c:a aac -b:a 192k -o lecture-normalized.mp4
+  - title: Raise or lower an album as a whole, keeping the differences between its tracks
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/ffmpeg-normalize 01.flac 02.flac 03.flac --batch -nt rms -t -20 -ext flac
+  - title: Measure a file and print its loudness as JSON, without writing a new one
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work:ro" ghcr.io/randomcontainers/ffmpeg-normalize song.flac --dry-run --print-stats
+combos:
+  - with: [ffmpeg]
+    default: true
+    base: ffmpeg
+    summary: ffmpeg-normalize with the FFmpeg it runs, for normalizing the loudness of audio and video files.
+    test:
+      - |
+        # Integrated loudness in LUFS, measured by FFmpeg's ebur128 filter,
+        # which ffmpeg-normalize does not use.
+        loudness() {
+          ffmpeg -hide_banner -nostats -i "$1" -map 0:a:0 -af ebur128 -f null - > ebur128.log 2>&1 \
+            || { tail -n 20 ebur128.log >&2; exit 1; }
+          awk '$1 == "I:" { v = $2 } END { print v }' ebur128.log
+        }
+        near() {
+          if ! awk -v got="$2" -v want="$3" 'BEGIN { exit !(got != "" && got - want <= 1 && want - got <= 1) }'; then
+            echo "$1 is '$2', expected $3 within 1" >&2
+            exit 1
+          fi
+        }
+        # A 1 kHz tone at about -42 LUFS, 19 LU below the default target. It gets
+        # quieter after 8 seconds, because loudnorm applies one constant gain only
+        # when the loudness range is not zero.
+        ffmpeg -v error -f lavfi -i sine=frequency=1000:sample_rate=48000:duration=15 -af "volume='if(lt(t,8),0.1,0.07)':eval=frame" -c:a pcm_s16le quiet.wav
+        before=$(loudness quiet.wav)
+        near 'the loudness of quiet.wav' "$before" -42
+        ffmpeg-normalize quiet.wav --verify -p -o ebu.wav > stats.json 2> ebu.err || { cat ebu.err >&2; exit 1; }
+        after=$(loudness ebu.wav)
+        near 'the loudness of ebu.wav' "$after" -23
+        /usr/local/lib/ffmpeg-normalize/bin/python3 -c 'import json; s, = json.load(open("stats.json")); assert s["verification"]["passed"], s; assert s["ebu_pass2"]["normalization_type"] == "linear", s; print(s["ebu_pass1"]["input_i"])' > input.txt
+        near 'input_i in stats.json' "$(cat input.txt)" "$before"
+        # The podcast preset, with the codec chosen from the file name.
+        ffmpeg-normalize quiet.wav --preset podcast -o podcast.mp3
+        after=$(loudness podcast.mp3)
+        near 'the loudness of podcast.mp3' "$after" -16
+        codec=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of default=nw=1:nk=1 podcast.mp3)
+        if [ "$codec" != mp3 ]; then echo "podcast.mp3 has the codec '$codec', expected mp3" >&2; exit 1; fi
+        # ReplayGain leaves the audio alone and tags the gain to the target,
+        # which mutagen writes and ffprobe reads back.
+        ffmpeg -v error -i quiet.wav -c:a libmp3lame -b:a 128k tagged.mp3
+        ffmpeg-normalize tagged.mp3 --replaygain
+        ffprobe -v error -show_format tagged.mp3 > tags.txt
+        near 'the ReplayGain of tagged.mp3' "$(sed -n 's/^TAG:REPLAYGAIN_TRACK_GAIN=\(.*\) dB$/\1/p' tags.txt)" 19
+      - |
+        loudness() {
+          ffmpeg -hide_banner -nostats -i "$1" -map 0:a:0 -af ebur128 -f null - > ebur128.log 2>&1 \
+            || { tail -n 20 ebur128.log >&2; exit 1; }
+          awk '$1 == "I:" { v = $2 } END { print v }' ebur128.log
+        }
+        # In a video only the sound changes: the picture is copied. The output
+        # goes to the default folder, normalized/.
+        ffmpeg -v error -f lavfi -i testsrc=duration=10:size=160x120:rate=10 -f lavfi -i sine=frequency=1000:sample_rate=48000:duration=10 \
+          -c:v mpeg4 -c:a aac clip.mkv
+        ffmpeg-normalize clip.mkv -c:a aac -b:a 128k
+        after=$(loudness normalized/clip.mkv)
+        if ! awk -v i="$after" 'BEGIN { exit !(i >= -24 && i <= -22) }'; then
+          echo "normalized/clip.mkv is at '$after' LUFS, expected -23 within 1" >&2
+          exit 1
+        fi
+        ffmpeg -v error -i clip.mkv -map 0:v:0 -c copy -f md5 - > video-in.md5
+        ffmpeg -v error -i normalized/clip.mkv -map 0:v:0 -c copy -f md5 - > video-out.md5
+        cmp video-in.md5 video-out.md5
+        # Batch mode gives two tracks the same gain, so they stay 10 dB apart.
+        for track in soft:-24dB loud:-14dB; do
+          ffmpeg -v error -f lavfi -i sine=frequency=1000:sample_rate=48000:duration=10 -af "volume=${track#*:}" -c:a pcm_s16le "${track%%:*}.wav"
+        done
+        ffmpeg-normalize soft.wav loud.wav --batch -nt rms -t -20 -ext wav
+        soft_in=$(loudness soft.wav); soft_out=$(loudness normalized/soft.wav)
+        loud_in=$(loudness loud.wav); loud_out=$(loudness normalized/loud.wav)
+        if ! awk -v a="$soft_in" -v b="$soft_out" -v c="$loud_in" -v d="$loud_out" \
+          'BEGIN { s = b - a; l = d - c; exit !(s > 5 && s - l < 0.5 && l - s < 0.5) }'; then
+          echo "expected one gain for both tracks, got soft $soft_in to $soft_out, loud $loud_in to $loud_out LUFS" >&2
+          exit 1
+        fi
