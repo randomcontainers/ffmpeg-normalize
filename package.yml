@@ -13,7 +13,7 @@ upstream:
   tag-pattern: '^(\d+\.\d+\.\d+)$'
   version-template: '{1}'
   versioning: semver
-  version: 1.47.4
+  version: 1.47.8
   cooldown: 24h
   publisher: slhck/ffmpeg-normalize
 image:
